@@ -19,6 +19,7 @@
 #include "ProbePortableProviders.h"
 #include "ProbeDev37ProviderAudit.h"
 #include "ProbeDev38ProviderPresentation.h"
+#include "ProbeDev40ProviderLifecycle.h"
 #include "ProbeDev19Authoring.h"
 #include "ProbeDev20Catalog.h"
 #include "ProbeDev23NativeBridge.h"
@@ -2542,6 +2543,11 @@ public:
                               .ToolTipText(LOCTEXT("Dev15QABrowserTip", "Search Tests and Packs, inspect readiness and export preflight reports."))
                               .OnClicked_Lambda([]() { ProbeDev15::OpenBrowser(); return FReply::Handled(); })
                               [ SNew(STextBlock).Text(LOCTEXT("Dev15QABrowser", "QA Browser")) ] ]
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2,0,2,0)
+                            [ SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                              .ToolTipText(LOCTEXT("Dev40ProvidersToolTip", "Browse portable JSON providers, inspect their tests and Packs, and review API audits."))
+                              .OnClicked_Lambda([]() { FGlobalTabmanager::Get()->TryInvokeTab(Probe::PortableTabId); return FReply::Handled(); })
+                              [ SNew(STextBlock).Text(LOCTEXT("Dev40ProvidersTool", "Providers")) ] ]
                             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2, 0, 3, 0)
                             [ SNew(SComboButton)
                               .ToolTipText(LOCTEXT("RunHistoryTip", "Browse saved runs, regressions and baselines."))
@@ -9737,12 +9743,33 @@ public:
                   [ SNew(SButton).Text(LOCTEXT("PortableProviderRefresh", "Validate & Refresh"))
                     .ToolTipText(LOCTEXT("PortableRefreshTip", "Validate Resources/Probe definitions from enabled plugins; never execute tests during discovery."))
                     .IsEnabled_Lambda([this]() { return !bRunning; })
-                    .OnClicked_Lambda([this]() { ProbePortable::Refresh();
-                        InspectorTitle = TEXT("INSPECTOR");
-                        InspectorSubtitle = TEXT("READ ONLY INSPECTION  |  No test is selected");
-                        SelectedId.Reset(); SelectedProvider.Reset();
-                        Feedback = ProbePortable::DiscoverySummary() + TEXT(" Registry refreshed; no definitions executed.");
-                        if (Preview.IsValid()) { Preview->SetText(FText::FromString(TEXT("Providers refreshed. Inspect a definition or open API Audit to review the current registry."))); }
+                    .OnClicked_Lambda([this]() {
+                        const ProbeDev40::FSnapshot Before = ProbeDev40::Capture(ProbePortable::Providers());
+                        const FString PreviousId = SelectedId;
+                        const FString PreviousProvider = SelectedProvider;
+                        const bool bWasPack = bSelectedPack;
+                        ProbePortable::Refresh();
+                        const ProbeDev40::FSnapshot After = ProbeDev40::Capture(ProbePortable::Providers());
+                        const ProbeDev40::FDelta Delta = ProbeDev40::Compare(Before, After);
+                        Feedback = ProbePortable::DiscoverySummary() + TEXT("  ") + Delta.Summary()
+                            + TEXT(" No definitions executed.");
+                        if (!PreviousId.IsEmpty() && ProbeDev40::HasDefinition(
+                                ProbePortable::Providers(), PreviousProvider, PreviousId, bWasPack))
+                        {
+                            ShowPreview(PreviousProvider, PreviousId, bWasPack);
+                        }
+                        else
+                        {
+                            SelectedId.Reset(); SelectedProvider.Reset(); bSelectedPack = false;
+                            InspectorTitle = TEXT("INSPECTOR");
+                            InspectorSubtitle = PreviousId.IsEmpty()
+                                ? TEXT("READ ONLY INSPECTION  |  No test is selected")
+                                : TEXT("SELECTION INVALIDATED  |  Definition no longer available");
+                            if (Preview.IsValid()) { Preview->SetText(FText::FromString(
+                                PreviousId.IsEmpty()
+                                ? TEXT("Registry refreshed. Select a definition or open API Audit.")
+                                : TEXT("The previously selected definition disappeared during refresh. Run and edit actions are disabled until you select an available definition."))); }
+                        }
                         Rebuild(); return FReply::Handled(); }) ]
                 + SHorizontalBox::Slot().AutoWidth().Padding(3,0)
                   [ SNew(SButton).Text(LOCTEXT("PortableCancel", "Cancel Run"))
@@ -9807,7 +9834,18 @@ public:
                                   (ProbePortable::RequiresAuthorization(SelectedId, bSelectedPack) ? TEXT("Run Actions...") : TEXT("Run Selected"))); })
                               .IsEnabled_Lambda([this]() { return !bRunning && !SelectedId.IsEmpty(); })
                               .ToolTipText(LOCTEXT("Dev39RunSelectionTip", "Run the inspected portable Test or Pack. Provider actions require confirmation."))
-                              .OnClicked_Lambda([this]() { return Execute(SelectedId, bSelectedPack); }) ]
+                              .OnClicked_Lambda([this]() {
+                                  if (!ProbeDev40::HasDefinition(ProbePortable::Providers(),
+                                      SelectedProvider, SelectedId, bSelectedPack))
+                                  {
+                                      SelectedId.Reset(); SelectedProvider.Reset(); bSelectedPack = false;
+                                      InspectorTitle = TEXT("INSPECTOR");
+                                      InspectorSubtitle = TEXT("SELECTION INVALIDATED");
+                                      Feedback = TEXT("Selected definition is no longer available. Refresh the registry and reselect before running.");
+                                      Rebuild();
+                                      return FReply::Handled();
+                                  }
+                                  return Execute(SelectedId, bSelectedPack); }) ]
                           + SHorizontalBox::Slot().AutoWidth().Padding(0,0,5,0)
                             [ SNew(SComboButton)
                               .IsEnabled_Lambda([this]() { return !SelectedId.IsEmpty(); })
@@ -9966,10 +10004,15 @@ private:
         const FString& ProviderName, const FString& Tip)
     {
         Contents->AddSlot().AutoHeight().Padding(4,1)
-        [ SNew(SButton)
-          .ButtonColorAndOpacity_Lambda([this,Id]() {
-              return SelectedId == Id ? FLinearColor(0.12f,0.35f,0.68f,1.f)
-                  : FLinearColor(0.2f,0.2f,0.2f,0.48f); })
+        [ SNew(SBorder)
+          .BorderImage(FAppStyle::GetBrush("WhiteBrush"))
+          .BorderBackgroundColor_Lambda([this, Id, bPack, ProviderName]() {
+              return (SelectedId == Id && bSelectedPack == bPack && SelectedProvider == ProviderName)
+                  ? FLinearColor(0.0f, 0.48f, 0.95f, 1.f)
+                  : FLinearColor::Transparent; })
+          .Padding(1.5f)
+          [ SNew(SButton)
+            .ButtonColorAndOpacity(FLinearColor(0.2f,0.2f,0.2f,0.48f))
           .ToolTipText(FText::FromString(Id + TEXT("\n") + Tip))
           .OnClicked_Lambda([this, Id, bPack, ProviderName]() {
               ShowPreview(ProviderName, Id, bPack); return FReply::Handled(); })
@@ -9980,7 +10023,7 @@ private:
             + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
               [ SNew(STextBlock).Text(FText::FromString(Label)) ]
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8,0,3,0)
-              [ SNew(SImage).Image(FAppStyle::GetBrush("Icons.ChevronRight")) ] ] ];
+              [ SNew(SImage).Image(FAppStyle::GetBrush("Icons.ChevronRight")) ] ] ] ];
     }
 
     TSharedRef<SWidget> BuildDefinitionMenu(const FString& ProviderName, const FString& Id, bool bPack)
